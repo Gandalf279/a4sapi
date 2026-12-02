@@ -28,6 +28,8 @@ import urllib3
 import tkinter as tk
 from tkinter import messagebox
 
+from app_config import data_dir, download_dir, load_settings, save_settings
+
 # Certificate verification is intentionally disabled, as requested.
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
@@ -44,8 +46,10 @@ USER_INFO_URL = f"{API_BASE}//Api/AppUser/GetUserInfo"
 
 SCHOOL_ID = 35
 REQUEST_TIMEOUT = 15
-TEMP_FOLDER = Path("temp")
-DATA_FOLDER = Path("data")
+# Raw API responses go to the platform temp directory; the simplified
+# schedule, grades and saved settings live in the user's app-data folder.
+TEMP_FOLDER = download_dir()
+DATA_FOLDER = data_dir()
 
 # Hardcoded IDs for the grades request (taken from the web app's request).
 STUDENT_CLASS_ID = 6527
@@ -691,24 +695,34 @@ class ScheduleApp:
         self.colors = self.LIGHT
         self._grade_scale: tuple[float, float] = (1.0, 6.0)
 
-        self.username_var = tk.StringVar()
-        self.pin_var = tk.StringVar()
+        saved = load_settings()
+        self.username_var = tk.StringVar(value=str(saved.get("username", "")))
+        self.password_var = tk.StringVar(value=str(saved.get("password", "")))
+        self.pin_var = tk.StringVar(value=str(saved.get("pin", "")))
         self.date_var = tk.StringVar(value=dt.date.today().isoformat())
         self.week_range_var = tk.StringVar()
-        self.filter_var = tk.BooleanVar(value=True)
-        self.merge_var = tk.BooleanVar(value=True)
-        self.show_password_var = tk.BooleanVar(value=False)
-        self.appearance_var = tk.StringVar(value="System")
+        self.filter_var = tk.BooleanVar(value=bool(saved.get("filter_relevant", True)))
+        self.merge_var = tk.BooleanVar(value=bool(saved.get("merge_slots", True)))
+        self.show_password_var = tk.BooleanVar(value=bool(saved.get("show_password", False)))
+        appearance = str(saved.get("appearance", "System"))
+        self.appearance_var = tk.StringVar(
+            value=appearance if appearance in ("System", "Light", "Dark") else "System"
+        )
         self.status_var = tk.StringVar(value="Sign in and fetch your school timetable.")
         self.count_var = tk.StringVar(value="No schedule loaded")
 
         ctk.set_default_color_theme("blue")
-        ctk.set_appearance_mode("System")
+        ctk.set_appearance_mode(self.appearance_var.get())
         self._build_layout()
+        self.password_entry.configure(
+            show="" if self.show_password_var.get() else "•"
+        )
         self.date_var.trace_add("write", self._update_week_label)
         self._update_week_label()
         self._apply_canvas_theme()
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self.root.after(120, self._poll_queue)
+        self.root.after(250, self._auto_fetch_saved_schedule)
 
     def _build_layout(self) -> None:
         self.root.grid_columnconfigure(0, weight=1)
@@ -804,12 +818,15 @@ class ScheduleApp:
             textvariable=self.username_var,
         )
         self.password_entry = self._make_labeled_entry(
-            controls, "Password", row=1, column=1, placeholder="Your password", show="•"
+            controls, "Password", row=1, column=1, placeholder="Your password",
+            show="•", textvariable=self.password_var,
         )
         self.pin_entry = self._make_labeled_entry(
             controls, "PIN (optional)", row=1, column=2, placeholder="Your PIN", show="•",
             textvariable=self.pin_var,
         )
+        for entry in (self.username_entry, self.password_entry, self.pin_entry):
+            entry.bind("<FocusOut>", lambda _event: self._save_preferences())
 
         options = ctk.CTkFrame(controls, fg_color="transparent")
         options.grid(row=1, column=3, sticky="nsew", padx=(8, 18), pady=(0, 5))
@@ -833,6 +850,7 @@ class ScheduleApp:
             options,
             text="Absence-relevant only",
             variable=self.filter_var,
+            command=self._save_preferences,
             font=ctk.CTkFont(size=11),
             checkbox_width=16,
             checkbox_height=16,
@@ -842,6 +860,7 @@ class ScheduleApp:
             options,
             text="Merge matching lessons",
             variable=self.merge_var,
+            command=self._save_preferences,
             font=ctk.CTkFont(size=11),
             checkbox_width=16,
             checkbox_height=16,
@@ -1162,8 +1181,43 @@ class ScheduleApp:
         entry.grid(row=1, column=0, sticky="ew")
         return entry
 
+    def _current_settings(self) -> dict[str, Any]:
+        return {
+            "username": self.username_var.get().strip(),
+            "password": self.password_var.get(),
+            "pin": self.pin_var.get(),
+            "appearance": self.appearance_var.get(),
+            "filter_relevant": bool(self.filter_var.get()),
+            "merge_slots": bool(self.merge_var.get()),
+            "show_password": bool(self.show_password_var.get()),
+        }
+
+    def _save_preferences(self) -> None:
+        """Persist account details, options and appearance for the next run."""
+        try:
+            save_settings(self._current_settings())
+        except OSError as exc:
+            self.status_var.set(f"Could not save settings: {exc}")
+
+    def _auto_fetch_saved_schedule(self) -> None:
+        """Refresh the timetable immediately when saved credentials exist."""
+        if self.busy:
+            return
+        if self.username_var.get().strip() and self.password_var.get():
+            self.status_var.set("Loaded saved login · refreshing this week's schedule…")
+            self._start_fetch()
+        else:
+            self.status_var.set(
+                "No saved login yet. Open Account & settings to add your details."
+            )
+
+    def _on_close(self) -> None:
+        self._save_preferences()
+        self.root.destroy()
+
     def _change_appearance(self, mode: str) -> None:
         ctk.set_appearance_mode(mode)
+        self._save_preferences()
         self.root.after(80, self._apply_canvas_theme)
 
     def _apply_canvas_theme(self) -> None:
@@ -1174,13 +1228,15 @@ class ScheduleApp:
 
     def _toggle_password(self) -> None:
         self.password_entry.configure(show="" if self.show_password_var.get() else "•")
+        self._save_preferences()
 
     def _start_fetch(self) -> None:
         if self.busy:
             return
         username = self.username_var.get().strip()
-        password = self.password_entry.get()
+        password = self.password_var.get()
         pin = self.pin_var.get()
+        self._save_preferences()
         if not username or not password:
             messagebox.showwarning(
                 "Missing login details", "Please enter your username and password."
@@ -1245,8 +1301,9 @@ class ScheduleApp:
         if self.grades_busy:
             return
         username = self.username_var.get().strip()
-        password = self.password_entry.get()
+        password = self.password_var.get()
         pin = self.pin_var.get()
+        self._save_preferences()
         if not username or not password:
             messagebox.showwarning(
                 "Missing login details",
